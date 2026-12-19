@@ -1,0 +1,18 @@
+[package]
+name = "lv-viserver"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "A minimal client for LabVIEW's VI Server TCP protocol"
+repository = "https://github.com/labview-package-manager/lv-viserver"
+
+[lib]
+name = "lv_viserver"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+# Not on crates.io (publish = false), so pinned to a commit. The PTH0 path
+# codec comes from here; md5 (BDPW hashes) is not needed.
+lv-file-format = { git = "https://github.com/labview-package-manager/lv-file-format", rev = "a5b08d2b356f85af2198658ad020d88a918f9c7d", default-features = false }

@@ -1,0 +1,188 @@
+//! LabVIEW's flattened path, `PTH0`, as the path it names on this machine.
+//!
+//! The record's bytes are read and written by lv-file-format's [`Pth`]; this
+//! module only says what a record means here: a symbolic root such as
+//! `<vilib>`, a relative path's "up" steps, and a drive letter's colon. VI
+//! Server sends paths this way, and a VI's `LIvi`/`LIbd` linker blocks store
+//! them the same way, so lvpm-core's linker reads its links through this too.
+
+use anyhow::{Result, bail};
+use lv_file_format::{PathEncoding, PathKind, Pth};
+use std::path::Path;
+
+/// Where a link's path starts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Absolute,
+    Relative,
+    /// Under a LabVIEW search root such as `<vilib>`; the root is not among
+    /// the components.
+    Symbolic(Root),
+    /// LabVIEW's "not a path".
+    NotAPath,
+    /// A kind this reader does not follow, as written: 3 is a UNC path.
+    Other(u16),
+}
+
+/// A symbolic path's root, as LabVIEW writes it between angle brackets.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Root {
+    ViLib,
+    UserLib,
+    InstrLib,
+    /// Any other `<...>`, as written, brackets included.
+    Other(String),
+}
+
+impl Root {
+    /// The root as LabVIEW writes it, brackets included.
+    pub fn text(&self) -> &str {
+        match self {
+            Root::ViLib => "<vilib>",
+            Root::UserLib => "<userlib>",
+            Root::InstrLib => "<instrlib>",
+            Root::Other(text) => text,
+        }
+    }
+
+    /// The folder of a LabVIEW installation (and of a venv package's `1/`
+    /// tree) that this root names. None for a root lvpm does not resolve.
+    pub fn folder(&self) -> Option<&'static str> {
+        match self {
+            Root::ViLib => Some("vi.lib"),
+            Root::UserLib => Some("user.lib"),
+            Root::InstrLib => Some("instr.lib"),
+            Root::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Component {
+    Name(String),
+    /// One folder up: an empty component of a relative path.
+    Up,
+}
+
+/// The path a `PTH0` record holds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LinkPath {
+    pub kind: Kind,
+    pub components: Vec<Component>,
+}
+
+impl LinkPath {
+    /// The path as this machine writes it. A drive letter, which LabVIEW
+    /// stores as a bare component, gets its colon back; a Linux path has one
+    /// root and no drives, so an absolute one is rooted again.
+    pub fn to_path_string(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        match &self.kind {
+            Kind::NotAPath => return "<Not A Path>".to_string(),
+            Kind::Symbolic(root) => parts.push(root.text().to_string()),
+            Kind::Absolute | Kind::Relative | Kind::Other(_) => {}
+        }
+        parts.extend(self.components.iter().map(|c| match c {
+            Component::Name(name) => name.clone(),
+            Component::Up => "..".to_string(),
+        }));
+        #[cfg(windows)]
+        {
+            if self.kind == Kind::Absolute
+                && let Some(first) = parts.first_mut()
+                && first.len() == 1
+                && first.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                first.push(':');
+            }
+            parts.join("\\")
+        }
+        #[cfg(not(windows))]
+        {
+            let rooted = matches!(self.kind, Kind::Absolute | Kind::Symbolic(_));
+            format!("{}{}", if rooted { "/" } else { "" }, parts.join("/"))
+        }
+    }
+}
+
+/// A name as LabVIEW wrote it: UTF-8 when it is valid, and otherwise in the
+/// system codepage, read byte for byte as Latin-1. That is lossless, so two
+/// different names stay different, which a lossy UTF-8 decode would not do.
+fn lv_name(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
+/// Read one flattened `PTH0` record from the start of `b`, and how many bytes
+/// it took. The inverse of [`encode_pth0`]. Kind 0 is an absolute path
+/// (symbolic when the first component is `<...>`), 1 a relative one, 2
+/// LabVIEW's "not a path" and 3 a UNC path, kept as [`Kind::Other`].
+pub fn decode_pth0(b: &[u8]) -> Result<(LinkPath, usize)> {
+    let (record, used) = Pth::parse_prefix(b)?;
+    if record.encoding != PathEncoding::Pth0 {
+        bail!("expected a PTH0 record, got {:?}", record.encoding);
+    }
+    let names: Vec<String> = record.components.iter().map(|c| lv_name(c)).collect();
+    let (kind, names) = match (record.kind, names.split_first()) {
+        (PathKind::NotAPath, _) => (Kind::NotAPath, Vec::new()),
+        (PathKind::Absolute, Some((root, rest)))
+            if root.starts_with('<') && root.ends_with('>') =>
+        {
+            let root = match root.as_str() {
+                "<vilib>" => Root::ViLib,
+                "<userlib>" => Root::UserLib,
+                "<instrlib>" => Root::InstrLib,
+                other => Root::Other(other.to_string()),
+            };
+            (Kind::Symbolic(root), rest.to_vec())
+        }
+        (PathKind::Absolute, _) => (Kind::Absolute, names),
+        (PathKind::Relative, _) => (Kind::Relative, names),
+        (PathKind::Unc, _) => (Kind::Other(3), names),
+    };
+    let relative = kind == Kind::Relative;
+    let components = names
+        .into_iter()
+        .map(|name| match name.is_empty() && relative {
+            true => Component::Up,
+            false => Component::Name(name),
+        })
+        .collect();
+    Ok((LinkPath { kind, components }, used))
+}
+
+/// Encode a path as LabVIEW's `PTH0` record, as an absolute path.
+///
+/// An absolute Windows path contributes its drive letter as the first
+/// component. A Linux path is the same record without one: `/usr/local` is
+/// `usr`, `local` (verified against LabVIEW 2026 Q3 on Linux).
+pub fn encode_pth0(path: &Path) -> Result<Vec<u8>> {
+    let s = path.to_string_lossy().replace('/', "\\");
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for (i, comp) in s.split('\\').filter(|c| !c.is_empty()).enumerate() {
+        // "C:" becomes the component "C".
+        if i == 0 && comp.len() == 2 && comp.ends_with(':') {
+            parts.push(comp.as_bytes()[..1].to_vec());
+        } else {
+            parts.push(comp.as_bytes().to_vec());
+        }
+    }
+    if parts.is_empty() {
+        bail!("cannot encode empty path");
+    }
+    if let Some(long) = parts.iter().find(|p| p.len() > 255) {
+        bail!(
+            "path component too long for PTH0: {:?}",
+            String::from_utf8_lossy(long)
+        );
+    }
+    let record = Pth {
+        encoding: PathEncoding::Pth0,
+        kind: PathKind::Absolute,
+        components: parts,
+        zero_length: false,
+    };
+    Ok(record.write()?)
+}
